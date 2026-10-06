@@ -1036,13 +1036,24 @@ namespace srv {
     std::shared_ptr<TransportTuple> parseTuple(const FBS::Transport::Tuple* binary)
     {
         auto tuple = std::make_shared<TransportTuple>();
-        
-        tuple->localAddress = binary->localAddress()->str();
+
+        // 远端未连接时 worker 会省略 remoteIp/remotePort 字段（PlainTransport.cpp
+        // 的 CreateTupleDirect 传 nullptr），缺失字段访问器返回 null，不能直接 ->str()。
+        if (!binary) {
+            SRV_LOGE("parseTuple() | binary is null");
+            return tuple;
+        }
+
+        if (auto localAddress = binary->localAddress()) {
+            tuple->localAddress = localAddress->str();
+        }
         tuple->localPort = binary->localPort();
-        tuple->remoteIp = binary->remoteIp()->str();
+        if (auto remoteIp = binary->remoteIp()) {
+            tuple->remoteIp = remoteIp->str();
+        }
         tuple->remotePort = binary->remotePort();
         tuple->protocol = parseProtocol(binary->protocol());
-        
+
         return tuple;
     }
 

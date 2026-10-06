@@ -80,12 +80,29 @@ namespace srv {
         auto reqData = MessageBuilder::createRequest(builder, reqId, _internal.transportId, FBS::Request::Method::TRANSPORT_DUMP);
         
         auto respData = channel->request(reqId, reqData);
-        
+
+        if (respData.empty()) {
+            SRV_LOGE("dump() | empty response from worker");
+            return nullptr;
+        }
+
         auto message = FBS::Message::GetMessage(respData.data());
-        
+        if (!message) {
+            SRV_LOGE("dump() | failed to parse response message");
+            return nullptr;
+        }
+
         auto response = message->data_as_Response();
-        
+        if (!response) {
+            SRV_LOGE("dump() | response is not a Response message");
+            return nullptr;
+        }
+
         auto dumpResponse = response->body_as_PlainTransport_DumpResponse();
+        if (!dumpResponse) {
+            SRV_LOGE("dump() | invalid PlainTransport dump response body");
+            return nullptr;
+        }
         
         return parsePlainTransportDumpResponse(dumpResponse);
     }
@@ -106,12 +123,29 @@ namespace srv {
         auto reqData = MessageBuilder::createRequest(builder, reqId, _internal.transportId, FBS::Request::Method::TRANSPORT_GET_STATS);
         
         auto respData = channel->request(reqId, reqData);
-        
+
+        if (respData.empty()) {
+            SRV_LOGE("getStats() | empty response from worker");
+            return nullptr;
+        }
+
         auto message = FBS::Message::GetMessage(respData.data());
-        
+        if (!message) {
+            SRV_LOGE("getStats() | failed to parse response message");
+            return nullptr;
+        }
+
         auto response = message->data_as_Response();
-        
+        if (!response) {
+            SRV_LOGE("getStats() | response is not a Response message");
+            return nullptr;
+        }
+
         auto getStatsResponse = response->body_as_PlainTransport_GetStatsResponse();
+        if (!getStatsResponse || !getStatsResponse->base()) {
+            SRV_LOGE("getStats() | invalid PlainTransport getStats response body");
+            return nullptr;
+        }
         
         return parseGetStatsResponse(getStatsResponse);
     }
@@ -128,12 +162,21 @@ namespace srv {
         }
         
         flatbuffers::FlatBufferBuilder builder;
-        
+
+        // worker 端校验：未启用 SRTP 的 transport 收到 srtpParameters 字段会抛
+        // "invalid srtpParameters (SRTP not enabled)"；启用 SRTP 时缺失则抛
+        // "missing srtpParameters (SRTP enabled)"。因此仅在调用方提供了
+        // SRTP 参数（cryptoSuite 非空）时才序列化该字段，否则字段缺省。
+        flatbuffers::Offset<FBS::SrtpParameters::SrtpParameters> srtpParametersOffset;
+        if (!params->srtpParameters.cryptoSuite.empty()) {
+            srtpParametersOffset = params->srtpParameters.serialize(builder);
+        }
+
         auto reqOffset = FBS::PlainTransport::CreateConnectRequestDirect(builder,
                                                                          params->ip.c_str(),
                                                                          params->port,
                                                                          params->rtcpPort,
-                                                                         params->srtpParameters.serialize(builder)
+                                                                         srtpParametersOffset
                                                                          );
         
         auto reqId = channel->genRequestId();
@@ -141,15 +184,38 @@ namespace srv {
         auto reqData = MessageBuilder::createRequest(builder, reqId, _internal.transportId, FBS::Request::Method::PLAINTRANSPORT_CONNECT, FBS::Request::Body::PlainTransport_ConnectRequest, reqOffset);
         
         auto respData = channel->request(reqId, reqData);
-        
+
+        if (respData.empty()) {
+            SRV_LOGE("connect() | empty response from worker");
+            return;
+        }
+
         auto message = FBS::Message::GetMessage(respData.data());
-        
+        if (!message) {
+            SRV_LOGE("connect() | failed to parse response message");
+            return;
+        }
+
         auto response = message->data_as_Response();
-        
+        if (!response) {
+            SRV_LOGE("connect() | response is not a Response message");
+            return;
+        }
+
         auto connectResponse = response->body_as_PlainTransport_ConnectResponse();
-        transportData()->tuple = *parseTuple(connectResponse->tuple());
-        transportData()->rtcpTuple = *parseTuple(connectResponse->rtcpTuple());
-        transportData()->srtpParameters = *parseSrtpParameters(connectResponse->srtpParameters());
+        if (!connectResponse) {
+            SRV_LOGE("connect() | invalid PlainTransport connect response body");
+            return;
+        }
+        if (auto tuple = connectResponse->tuple()) {
+            transportData()->tuple = *parseTuple(tuple);
+        }
+        if (auto rtcpTuple = connectResponse->rtcpTuple()) {
+            transportData()->rtcpTuple = *parseTuple(rtcpTuple);
+        }
+        if (auto srtpParameters = connectResponse->srtpParameters()) {
+            transportData()->srtpParameters = *parseSrtpParameters(srtpParameters);
+        }
     }
 
     void PlainTransportController::handleWorkerNotifications()
@@ -217,6 +283,11 @@ namespace srv
     {
         auto dump = std::make_shared<PlainTransportDump>();
         
+        if (!binary || !binary->base()) {
+            SRV_LOGE("parsePlainTransportDumpResponse() | invalid dump response body");
+            return dump;
+        }
+        
         auto baseDump = parseBaseTransportDump(binary->base());
         
         dump->id = baseDump->id;
@@ -241,7 +312,9 @@ namespace srv
         if (auto tuple = binary->tuple()) {
             dump->tuple = *parseTuple(tuple);
         }
-        dump->rtcpTuple = *parseTuple(binary->rtcpTuple());
+        if (auto rtcpTuple = binary->rtcpTuple()) {
+            dump->rtcpTuple = *parseTuple(rtcpTuple);
+        }
         
         if (auto params = binary->srtpParameters()) {
             dump->srtpParameters = *parseSrtpParameters(params);
@@ -281,8 +354,12 @@ namespace srv
         stats->type = "";
         stats->rtcpMux = binary->rtcpMux();
         stats->comedia = binary->comedia();
-        stats->tuple = *parseTuple(binary->tuple());
-        stats->rtcpTuple = *parseTuple(binary->rtcpTuple());
+        if (auto tuple = binary->tuple()) {
+            stats->tuple = *parseTuple(tuple);
+        }
+        if (auto rtcpTuple = binary->rtcpTuple()) {
+            stats->rtcpTuple = *parseTuple(rtcpTuple);
+        }
         
         return stats;
     }

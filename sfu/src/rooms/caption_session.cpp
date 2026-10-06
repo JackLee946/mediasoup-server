@@ -1,0 +1,595 @@
+/************************************************************************
+* @FileName: caption_session.cpp
+*************************************************************************/
+
+#include "caption_session.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "nlohmann/json.hpp"
+#include "srv_logger.h"
+#include "interface/i_router_controller.h"
+#include "interface/i_producer_controller.h"
+#include "interface/i_consumer_controller.h"
+#include "interface/i_transport_controller.h"
+#include "plain_transport_controller.h"
+#include "rtp_parameters.h"
+
+namespace sfu {
+
+namespace {
+
+std::string envOr(const char* key, const std::string& fallback)
+{
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, key) == 0 && buf) {
+        std::string v(buf);
+        free(buf);
+        if (!v.empty()) return v;
+    }
+#else
+    if (const char* v = std::getenv(key)) {
+        if (*v) return std::string(v);
+    }
+#endif
+    return fallback;
+}
+
+std::string exeDirHint()
+{
+#ifdef _WIN32
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    std::filesystem::path p(path);
+    return p.parent_path().string();
+#else
+    return ".";
+#endif
+}
+
+} // namespace
+
+std::atomic<int> CaptionSession::_nextPort{ 32000 };
+std::atomic<int> CaptionSession::_nextOutPort{ 42000 };
+
+CaptionSession::CaptionSession(const std::shared_ptr<srv::IRouterController>& router,
+                               const std::string& roomId)
+    : _router(router)
+    , _roomId(roomId)
+{
+}
+
+CaptionSession::~CaptionSession()
+{
+    stop();
+}
+
+std::string CaptionSession::language() const
+{
+    std::lock_guard<std::mutex> lk(_mutex);
+    return _lang;
+}
+
+void CaptionSession::setResultCallback(CaptionResultCallback cb)
+{
+    std::lock_guard<std::mutex> lk(_mutex);
+    _callback = std::move(cb);
+}
+
+void CaptionSession::addSubscriber(const std::string& peerId)
+{
+    if (peerId.empty()) return;
+    std::lock_guard<std::mutex> lk(_mutex);
+    _subscribers.insert(peerId);
+}
+
+void CaptionSession::removeSubscriber(const std::string& peerId)
+{
+    std::lock_guard<std::mutex> lk(_mutex);
+    _subscribers.erase(peerId);
+}
+
+bool CaptionSession::hasSubscribers() const
+{
+    std::lock_guard<std::mutex> lk(_mutex);
+    return !_subscribers.empty();
+}
+
+std::unordered_set<std::string> CaptionSession::subscribers() const
+{
+    std::lock_guard<std::mutex> lk(_mutex);
+    return _subscribers;
+}
+
+void CaptionSession::setLanguage(const std::string& lang)
+{
+    std::string normalized = lang.empty() ? "zh" : lang;
+    if (normalized != "zh" && normalized != "en" && normalized != "auto")
+        normalized = "zh";
+
+    std::lock_guard<std::mutex> lk(_mutex);
+    _lang = normalized;
+    if (_enabled) {
+        nlohmann::json j;
+        j["cmd"] = "setLang";
+        j["lang"] = _lang;
+        writeWorkerJson(j.dump());
+    }
+}
+
+bool CaptionSession::start()
+{
+    std::lock_guard<std::mutex> lk(_mutex);
+    if (_enabled) return true;
+    if (!ensureWorkerLocked()) {
+        SRV_LOGE("CaptionSession[%s]: failed to start ASR worker", _roomId.c_str());
+        return false;
+    }
+    _enabled = true;
+    SRV_LOGI("CaptionSession[%s]: started lang=%s", _roomId.c_str(), _lang.c_str());
+    return true;
+}
+
+void CaptionSession::stop()
+{
+    std::thread reader;
+    {
+        std::lock_guard<std::mutex> lk(_mutex);
+        if (!_enabled && !_readerRunning) {
+            stopWorkerLocked();
+            return;
+        }
+        _enabled = false;
+        writeWorkerJson(R"({"cmd":"quit"})");
+        for (auto& kv : _streamsByProducer) {
+            if (kv.second.plainTransport)
+                kv.second.plainTransport->close();
+        }
+        _streamsByProducer.clear();
+
+        // 通知读取线程退出并结束 worker 进程：进程退出后其 stdout 写端关闭，
+        // 阻塞中的 ReadFile 会返回，循环检测到 _readerRunning=false 后退出。
+        // 此时不能关闭 _stdoutRead（读取线程可能仍阻塞在该句柄的 ReadFile 上，
+        // Windows 下关闭正在被同步 I/O 使用的句柄是未定义行为）。
+        _readerRunning = false;
+        stopProcessLocked();
+        reader = std::move(_readerThread);
+    }
+
+    // join 必须在 _mutex 之外：readerLoop 需要短暂持有 _mutex 拷贝回调，
+    // 回调内部还可能持有 Room::_captionMutex（调用方须先释放该锁再调用 stop）。
+    if (reader.joinable())
+        reader.join();
+
+    {
+        std::lock_guard<std::mutex> lk(_mutex);
+        stopWorkerLocked();
+    }
+    SRV_LOGI("CaptionSession[%s]: stopped", _roomId.c_str());
+}
+
+bool CaptionSession::createPlainTransportForProducer(
+    const std::shared_ptr<srv::IProducerController>& producer,
+    CaptionStream& outStream)
+{
+    if (!_router || !producer) return false;
+
+    SRV_LOGI("CaptionSession[%s]: attach producer=%s: begin",
+             _roomId.c_str(), producer->id().c_str());
+
+    int rtpPort = _nextPort.fetch_add(2);
+    int rtcpPort = rtpPort + 1;
+    // ffmpeg 接收端口：worker 由 connect() 推流到此，SDP 同步声明
+    int outRtpPort = _nextOutPort.fetch_add(2);
+    int outRtcpPort = outRtpPort + 1;
+
+    auto options = std::make_shared<srv::PlainTransportOptions>();
+    options->listenInfo.protocol = "udp";
+    options->listenInfo.ip = "127.0.0.1";
+    options->listenInfo.port = static_cast<uint16_t>(rtpPort);
+    options->rtcpListenInfo.protocol = "udp";
+    options->rtcpListenInfo.ip = "127.0.0.1";
+    options->rtcpListenInfo.port = static_cast<uint16_t>(rtcpPort);
+    options->rtcpMux = false;
+    options->comedia = false;
+    options->enableSrtp = false;
+
+    std::shared_ptr<srv::ITransportController> transport;
+    try {
+        SRV_LOGI("CaptionSession[%s]: attach producer=%s: createPlainTransport",
+                 _roomId.c_str(), producer->id().c_str());
+        transport = _router->createPlainTransportController(options);
+        SRV_LOGI("CaptionSession[%s]: attach producer=%s: createPlainTransport done",
+                 _roomId.c_str(), producer->id().c_str());
+    } catch (const std::exception& e) {
+        SRV_LOGE("CaptionSession[%s]: createPlainTransport failed: %s", _roomId.c_str(), e.what());
+        return false;
+    }
+    if (!transport) return false;
+
+    auto cp = std::make_shared<srv::ConnectParams>();
+    cp->ip = "127.0.0.1";
+    cp->port = static_cast<uint16_t>(outRtpPort);
+    cp->rtcpPort = static_cast<uint16_t>(outRtcpPort);
+    try {
+        SRV_LOGI("CaptionSession[%s]: attach producer=%s: connect",
+                 _roomId.c_str(), producer->id().c_str());
+        transport->connect(cp);
+        SRV_LOGI("CaptionSession[%s]: attach producer=%s: connect done",
+                 _roomId.c_str(), producer->id().c_str());
+    } catch (const std::exception& e) {
+        SRV_LOGE("CaptionSession[%s]: connect failed: %s", _roomId.c_str(), e.what());
+        transport->close();
+        return false;
+    }
+
+    auto co = std::make_shared<srv::ConsumerOptions>();
+    co->producerId = producer->id();
+    co->rtpCapabilities = _router->rtpCapabilities();
+    co->paused = false;
+    co->pipe = true;
+
+    std::shared_ptr<srv::IConsumerController> consumer;
+    try {
+        SRV_LOGI("CaptionSession[%s]: attach producer=%s: consume(pipe)",
+                 _roomId.c_str(), producer->id().c_str());
+        consumer = transport->consume(co);
+        SRV_LOGI("CaptionSession[%s]: attach producer=%s: consume done",
+                 _roomId.c_str(), producer->id().c_str());
+    } catch (const std::exception& e) {
+        SRV_LOGE("CaptionSession[%s]: consume failed: %s", _roomId.c_str(), e.what());
+        transport->close();
+        return false;
+    }
+    if (!consumer) {
+        transport->close();
+        return false;
+    }
+
+    SRV_LOGI("CaptionSession[%s]: attach producer=%s: read rtpParameters",
+             _roomId.c_str(), producer->id().c_str());
+    const auto& rtp = consumer->rtpParameters();
+    if (rtp.codecs.empty() || rtp.encodings.empty()) {
+        transport->close();
+        return false;
+    }
+
+    const auto& codec = rtp.codecs.front();
+    const auto& encoding = rtp.encodings.front();
+
+    outStream.producerId = producer->id();
+    outStream.localPort = outRtpPort;
+    outStream.rtcpPort = outRtcpPort;
+    outStream.payloadType = codec.payloadType;
+    outStream.clockRate = codec.clockRate;
+    outStream.channels = (codec.channels > 0) ? codec.channels : 1;
+    outStream.ssrc = encoding.ssrc;
+    outStream.mimeType = codec.mimeType;
+    outStream.plainTransport = transport;
+    SRV_LOGI("CaptionSession[%s]: attach producer=%s: done (ssrc=%u, pt=%u)",
+             _roomId.c_str(), producer->id().c_str(),
+             static_cast<unsigned>(outStream.ssrc),
+             static_cast<unsigned>(outStream.payloadType));
+    return true;
+}
+
+std::string CaptionSession::writeSdpFile(const CaptionStream& s) const
+{
+    std::string codecName = s.mimeType;
+    auto pos = codecName.find('/');
+    if (pos != std::string::npos)
+        codecName = codecName.substr(pos + 1);
+
+    std::ostringstream sdp;
+    sdp << "v=0\r\n"
+        << "o=- 0 0 IN IP4 127.0.0.1\r\n"
+        << "s=caption_" << s.peerId << "\r\n"
+        << "c=IN IP4 127.0.0.1\r\n"
+        << "t=0 0\r\n"
+        << "m=audio " << s.localPort << " RTP/AVP " << (int)s.payloadType << "\r\n"
+        << "a=rtcp:" << s.rtcpPort << " IN IP4 127.0.0.1\r\n"
+        << "a=rtpmap:" << (int)s.payloadType << " " << codecName << "/"
+        << s.clockRate << "/" << (int)s.channels << "\r\n"
+        << "a=ssrc:" << s.ssrc << " cname:caption\r\n"
+        << "a=recvonly\r\n";
+
+    auto dir = std::filesystem::temp_directory_path() / "mediasoup_captions";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    auto path = (dir / (_roomId + "_" + s.producerId + ".sdp")).string();
+    std::ofstream f(path, std::ios::binary);
+    f << sdp.str();
+    return path;
+}
+
+bool CaptionSession::addAudioProducer(const std::string& peerId,
+                                      const std::string& displayName,
+                                      const std::shared_ptr<srv::IProducerController>& producer)
+{
+    if (!producer || producer->kind() != "audio" || peerId.empty())
+        return false;
+
+    std::lock_guard<std::mutex> lk(_mutex);
+    if (!_enabled)
+        return false;
+    if (_streamsByProducer.count(producer->id()))
+        return true;
+
+    CaptionStream stream;
+    stream.peerId = peerId;
+    stream.displayName = displayName.empty() ? peerId : displayName;
+    if (!createPlainTransportForProducer(producer, stream))
+        return false;
+    stream.sdpPath = writeSdpFile(stream);
+
+    nlohmann::json j;
+    j["cmd"] = "add";
+    j["peerId"] = stream.peerId;
+    j["displayName"] = stream.displayName;
+    j["sdpPath"] = stream.sdpPath;
+    if (!writeWorkerJson(j.dump())) {
+        if (stream.plainTransport)
+            stream.plainTransport->close();
+        return false;
+    }
+
+    _streamsByProducer[producer->id()] = std::move(stream);
+    SRV_LOGI("CaptionSession[%s]: add audio peer=%s producer=%s",
+             _roomId.c_str(), peerId.c_str(), producer->id().c_str());
+    return true;
+}
+
+void CaptionSession::removeProducer(const std::string& producerId)
+{
+    std::lock_guard<std::mutex> lk(_mutex);
+    auto it = _streamsByProducer.find(producerId);
+    if (it == _streamsByProducer.end())
+        return;
+
+    nlohmann::json j;
+    j["cmd"] = "remove";
+    j["peerId"] = it->second.peerId;
+    writeWorkerJson(j.dump());
+
+    if (it->second.plainTransport)
+        it->second.plainTransport->close();
+    _streamsByProducer.erase(it);
+}
+
+void CaptionSession::removePeer(const std::string& peerId)
+{
+    std::vector<std::string> toRemove;
+    {
+        std::lock_guard<std::mutex> lk(_mutex);
+        _subscribers.erase(peerId);
+        for (const auto& kv : _streamsByProducer) {
+            if (kv.second.peerId == peerId)
+                toRemove.push_back(kv.first);
+        }
+    }
+    for (const auto& pid : toRemove)
+        removeProducer(pid);
+}
+
+bool CaptionSession::writeWorkerJson(const std::string& jsonLine)
+{
+    std::string line = jsonLine;
+    if (line.empty() || line.back() != '\n')
+        line.push_back('\n');
+
+#ifdef _WIN32
+    if (!_stdinWrite) return false;
+    DWORD written = 0;
+    return WriteFile(_stdinWrite, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) != 0;
+#else
+    if (!_workerPipe) return false;
+    return fputs(line.c_str(), _workerPipe) >= 0 && fflush(_workerPipe) == 0;
+#endif
+}
+
+bool CaptionSession::ensureWorkerLocked()
+{
+#ifdef _WIN32
+    if (_proc) return true;
+
+    std::string python = envOr("CAPTION_PYTHON", "python");
+    std::string script = envOr("CAPTION_WORKER",
+        (std::filesystem::path(exeDirHint()) / ".." / "tools" / "caption_asr_worker.py").lexically_normal().string());
+    // Also try repo-relative from sfu install/bin
+    if (!std::filesystem::exists(script)) {
+        auto alt = std::filesystem::path(exeDirHint()) / "tools" / "caption_asr_worker.py";
+        if (std::filesystem::exists(alt))
+            script = alt.string();
+    }
+
+    std::string asrUrl = envOr("CAPTION_ASR_URL", "ws://127.0.0.1:10095/");
+    std::string ffmpeg = envOr("CAPTION_FFMPEG", "ffmpeg");
+    std::string mock = envOr("CAPTION_MOCK", "1"); // default mock so VS builds work without FunASR
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE stdinRead = nullptr, stdoutWrite = nullptr;
+    if (!CreatePipe(&stdinRead, &_stdinWrite, &sa, 0)) return false;
+    if (!CreatePipe(&_stdoutRead, &stdoutWrite, &sa, 0)) {
+        CloseHandle(stdinRead);
+        CloseHandle(_stdinWrite);
+        _stdinWrite = nullptr;
+        return false;
+    }
+    SetHandleInformation(_stdinWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(_stdoutRead, HANDLE_FLAG_INHERIT, 0);
+
+    std::ostringstream cmd;
+    cmd << "\"" << python << "\" \"" << script << "\""
+        << " --asr-url \"" << asrUrl << "\""
+        << " --ffmpeg \"" << ffmpeg << "\""
+        << " --lang " << _lang
+        << " --room \"" << _roomId << "\"";
+    if (mock == "1" || mock == "true" || mock == "TRUE")
+        cmd << " --mock";
+
+    std::string cmdLine = cmd.str();
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = stdinRead;
+    si.hStdOutput = stdoutWrite;
+    // worker 的 stderr 落到独立文件（Traceback / 脚本内部 log 均可观测），
+    // 不再继承 sfu 自身 stderr（GUI/服务态下该句柄可能无效导致脚本异常）
+    HANDLE errFile = nullptr;
+    {
+        char tempDir[MAX_PATH] = {};
+        if (GetTempPathA(MAX_PATH, tempDir) > 0) {
+            std::string errLogPath = (std::filesystem::path(tempDir) / "caption_worker.log").string();
+            SECURITY_ATTRIBUTES saErr{};
+            saErr.nLength = sizeof(saErr);
+            saErr.bInheritHandle = TRUE;
+            errFile = CreateFileA(errLogPath.c_str(), FILE_APPEND_DATA,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &saErr,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        si.hStdError = errFile ? errFile : GetStdHandle(STD_ERROR_HANDLE);
+    }
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessA(
+        nullptr,
+        cmdLine.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+
+    CloseHandle(stdinRead);
+    CloseHandle(stdoutWrite);
+    if (errFile)
+        CloseHandle(errFile);
+
+    if (!ok) {
+        SRV_LOGE("CaptionSession[%s]: CreateProcess failed err=%lu cmd=%s",
+                 _roomId.c_str(), GetLastError(), cmdLine.c_str());
+        CloseHandle(_stdinWrite);
+        CloseHandle(_stdoutRead);
+        _stdinWrite = nullptr;
+        _stdoutRead = nullptr;
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    _proc = pi.hProcess;
+    SRV_LOGI("CaptionSession[%s]: ASR worker spawned pid=%lu cmd=%s",
+             _roomId.c_str(), static_cast<unsigned long>(pi.dwProcessId), cmdLine.c_str());
+    _readerRunning = true;
+    _readerThread = std::thread([this]() { readerLoop(); });
+
+    nlohmann::json cfg;
+    cfg["cmd"] = "config";
+    cfg["lang"] = _lang;
+    cfg["asrUrl"] = asrUrl;
+    cfg["ffmpeg"] = ffmpeg;
+    cfg["mock"] = (mock == "1" || mock == "true" || mock == "TRUE");
+    writeWorkerJson(cfg.dump());
+    return true;
+#else
+    if (_workerPipe) return true;
+    // Non-Windows: use popen bidirectional is awkward; require named helper later.
+    SRV_LOGE("CaptionSession: non-Windows worker spawn not implemented in this build");
+    return false;
+#endif
+}
+
+void CaptionSession::stopProcessLocked()
+{
+#ifdef _WIN32
+    if (_stdinWrite) {
+        CloseHandle(_stdinWrite);
+        _stdinWrite = nullptr;
+    }
+    if (_proc) {
+        TerminateProcess(_proc, 0);
+        WaitForSingleObject(_proc, 2000);
+        CloseHandle(_proc);
+        _proc = nullptr;
+    }
+#endif
+}
+
+void CaptionSession::stopWorkerLocked()
+{
+#ifdef _WIN32
+    stopProcessLocked();
+    // _stdoutRead 只能在读取线程 join 之后关闭（见 stop()）
+    if (_stdoutRead) {
+        CloseHandle(_stdoutRead);
+        _stdoutRead = nullptr;
+    }
+#else
+    if (_workerPipe) {
+        pclose(_workerPipe);
+        _workerPipe = nullptr;
+    }
+#endif
+}
+
+void CaptionSession::readerLoop()
+{
+    std::string buffer;
+    char chunk[512];
+    SRV_LOGI("CaptionSession[%s]: readerLoop start", _roomId.c_str());
+
+#ifdef _WIN32
+    while (_readerRunning && _stdoutRead) {
+        DWORD n = 0;
+        if (!ReadFile(_stdoutRead, chunk, sizeof(chunk), &n, nullptr) || n == 0) {
+            SRV_LOGI("CaptionSession[%s]: readerLoop ReadFile ended err=%lu running=%d",
+                     _roomId.c_str(), GetLastError(), _readerRunning ? 1 : 0);
+            break;
+        }
+        buffer.append(chunk, chunk + n);
+        size_t pos;
+        while ((pos = buffer.find('\n')) != std::string::npos) {
+            std::string line = buffer.substr(0, pos);
+            buffer.erase(0, pos + 1);
+            if (line.empty()) continue;
+            try {
+                auto j = nlohmann::json::parse(line);
+                CaptionResult r;
+                r.peerId = j.value("peerId", "");
+                r.displayName = j.value("displayName", r.peerId);
+                r.text = j.value("text", "");
+                r.isFinal = j.value("isFinal", false);
+                r.lang = j.value("lang", "zh");
+                if (r.peerId.empty() || r.text.empty())
+                    continue;
+                SRV_LOGI("CaptionSession[%s]: caption result peer=%s final=%d text=%s",
+                         _roomId.c_str(), r.peerId.c_str(), r.isFinal ? 1 : 0, r.text.c_str());
+                CaptionResultCallback cb;
+                {
+                    std::lock_guard<std::mutex> lk(_mutex);
+                    cb = _callback;
+                }
+                if (cb)
+                    cb(r);
+            } catch (...) {
+                SRV_LOGI("CaptionSession[%s]: readerLoop bad line: %s",
+                         _roomId.c_str(), line.substr(0, 120).c_str());
+            }
+        }
+    }
+    SRV_LOGI("CaptionSession[%s]: readerLoop exit (running=%d)", _roomId.c_str(), _readerRunning ? 1 : 0);
+#endif
+}
+
+} // namespace sfu

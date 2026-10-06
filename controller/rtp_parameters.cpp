@@ -141,7 +141,12 @@ namespace srv {
 
         rtcp = this->rtcp.serialize(builder);
 
-        return FBS::RtpParameters::CreateRtpParametersDirect(builder, mid.c_str(), &codecs, &headerExtensions, &encodings, rtcp);
+        // mid 为空时必须传 nullptr 使字段缺省：flatbuffers 中"存在但为空"的 mid
+        // 会被 worker RtpParameters 构造 MS_THROW_TYPE_ERROR("empty mid")。
+        // pipe 消费者按设计没有 mid，序列化空串会导致 transport.consume 失败。
+        const char* midStr = this->mid.empty() ? nullptr : this->mid.c_str();
+
+        return FBS::RtpParameters::CreateRtpParametersDirect(builder, midStr, &codecs, &headerExtensions, &encodings, rtcp);
     }
 
     std::string rtpHeaderExtensionUriFromFbs(FBS::RtpParameters::RtpHeaderExtensionUri uri)
@@ -219,23 +224,42 @@ namespace srv {
     std::shared_ptr<RtpEncodingParameters> parseRtpEncodingParameters(const FBS::RtpParameters::RtpEncodingParameters* data)
     {
         auto parameters = std::make_shared<RtpEncodingParameters>();
-    
+
+        // 音频编码通常缺少 rid/rtx/scalabilityMode 可选字段，缺失时访问器返回 null。
+        if (!data) {
+            SRV_LOGE("parseRtpEncodingParameters() | data is null");
+            return parameters;
+        }
+
         parameters->ssrc = data->ssrc().value_or(0);
-        parameters->rid = data->rid()->str();
+        if (auto rid = data->rid()) {
+            parameters->rid = rid->str();
+        }
         parameters->codecPayloadType = data->codecPayloadType().value_or(0);
-        parameters->rtx.ssrc = data->rtx()->ssrc();
+        if (auto rtx = data->rtx()) {
+            parameters->rtx.ssrc = rtx->ssrc();
+        }
         parameters->dtx = data->dtx();
-        parameters->scalabilityMode = data->scalabilityMode()->str();
+        if (auto scalabilityMode = data->scalabilityMode()) {
+            parameters->scalabilityMode = scalabilityMode->str();
+        }
         parameters->maxBitrate = data->maxBitrate().value_or(0);
-        
+
         return parameters;
     }
 
     std::shared_ptr<RtpParameters> parseRtpParameters(const FBS::RtpParameters::RtpParameters* data)
     {
         auto rtpParameters = std::make_shared<RtpParameters>();
-        
-        rtpParameters->mid = data->mid()->str();
+
+        if (!data) {
+            SRV_LOGE("parseRtpParameters() | data is null");
+            return rtpParameters;
+        }
+
+        if (auto mid = data->mid()) {
+            rtpParameters->mid = mid->str();
+        }
 
         const auto* codecsFbs = data->codecs();
         for (const auto& codec : *codecsFbs) {
@@ -271,11 +295,17 @@ namespace srv {
         for (const auto& encoding : *data->encodings()) {
             RtpEncodingParameters parameters;
             parameters.ssrc = encoding->ssrc().value_or(0);
-            parameters.rid = encoding->rid()->str();
+            if (auto rid = encoding->rid()) {
+                parameters.rid = rid->str();
+            }
             parameters.codecPayloadType = encoding->codecPayloadType().value_or(0);
-            parameters.rtx.ssrc = encoding->rtx()->ssrc();
+            if (auto rtx = encoding->rtx()) {
+                parameters.rtx.ssrc = rtx->ssrc();
+            }
             parameters.dtx = encoding->dtx();
-            parameters.scalabilityMode = encoding->scalabilityMode()->str();
+            if (auto scalabilityMode = encoding->scalabilityMode()) {
+                parameters.scalabilityMode = scalabilityMode->str();
+            }
             parameters.maxBitrate = encoding->maxBitrate().value_or(0);
             rtpParameters->encodings.emplace_back(parameters);
         }

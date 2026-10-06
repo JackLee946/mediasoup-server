@@ -25,6 +25,8 @@
 #include "interface/i_rtp_observer_controller.h"
 #include "video_sharing_controller.hpp"
 #include "video_producer_quality_controller.hpp"
+#include "caption_session.hpp"
+#include <unordered_set>
 
 std::shared_ptr<Room> Room::create(const std::string& roomId, int32_t consumerReplicas)
 {
@@ -191,6 +193,18 @@ void Room::close()
 
     _closed = true;
 
+    {
+        // stop() 内部会 join 读取线程，其回调需要 _captionMutex，
+        // 因此必须在释放该锁之后再调用 stop
+        std::shared_ptr<sfu::CaptionSession> captionSession;
+        {
+            std::lock_guard<std::mutex> lock(_captionMutex);
+            captionSession = std::move(_captionSession);
+        }
+        if (captionSession)
+            captionSession->stop();
+    }
+
     auto audioLevelObserverController = std::dynamic_pointer_cast<srv::AudioLevelObserverController>(_audioLevelObserverController);
     audioLevelObserverController->volumesSignal.disconnect_all();
     audioLevelObserverController->silenceSignal.disconnect_all();
@@ -213,6 +227,22 @@ void Room::onPeerClose(const std::string& peerId)
     }
 
     SRV_LOGD("protoo Peer 'close' event [peerId: %s]", peerId.c_str());
+
+    {
+        // stop() 内部会 join 读取线程，其回调需要 _captionMutex，
+        // 因此必须在释放该锁之后再调用 stop
+        std::shared_ptr<sfu::CaptionSession> captionSession;
+        {
+            std::lock_guard<std::mutex> lock(_captionMutex);
+            if (_captionSession) {
+                _captionSession->removePeer(peerId);
+                if (!_captionSession->hasSubscribers())
+                    captionSession = std::move(_captionSession);
+            }
+        }
+        if (captionSession)
+            captionSession->stop();
+    }
 
     {
         nlohmann::json msg;
@@ -683,6 +713,15 @@ void Room::onHandleRequestImpl(const std::shared_ptr<Peer>& peer, const nlohmann
     else if (method == "changeDisplayName") {
         onHandleChangeDisplayName(peer, request, accept, reject);
     }
+    else if (method == "enableCaptions") {
+        onHandleEnableCaptions(peer, request, accept, reject);
+    }
+    else if (method == "disableCaptions") {
+        onHandleDisableCaptions(peer, request, accept, reject);
+    }
+    else if (method == "setCaptionLanguage") {
+        onHandleSetCaptionLanguage(peer, request, accept, reject);
+    }
     else if (method == "getTransportStats") {
         onHandleGetTransportStats(peer, request, accept, reject);
     }
@@ -1138,6 +1177,7 @@ void Room::onHandleDefaultProduce(const std::shared_ptr<Peer>& peer, const nlohm
     if (producerController->kind() == "audio") {
         _audioLevelObserverController->addProducer(producerController->id());
         _activeSpeakerObserverController->addProducer(producerController->id());
+        attachCaptionAudioProducer(peer, producerController);
     }
 }
 
@@ -1300,6 +1340,11 @@ void Room::onHandleCloseProducer(const std::shared_ptr<Peer>& peer, const nlohma
     std::shared_ptr<srv::IProducerController> producerConstroller;
     if (peer->data()->producerControllers.contains(producerId)) {
         producerConstroller = peer->data()->producerControllers[producerId];
+        {
+            std::lock_guard<std::mutex> lock(_captionMutex);
+            if (_captionSession)
+                _captionSession->removeProducer(producerConstroller->id());
+        }
         producerConstroller->close();
         peer->data()->producerControllers.erase(producerConstroller->id());
         accept(request, {});
@@ -1663,6 +1708,127 @@ void Room::onHandleChangeDisplayName(const std::shared_ptr<Peer>& peer, const nl
     }
     
     accept(request, {});
+}
+
+void Room::ensureCaptionSession()
+{
+    if (_captionSession)
+        return;
+    _captionSession = std::make_shared<sfu::CaptionSession>(_routerController, _id);
+    _captionSession->setResultCallback([wroom = weak_from_this()](const sfu::CaptionResult& result) {
+        auto room = wroom.lock();
+        if (!room) return;
+        room->broadcastCaption(result);
+    });
+}
+
+void Room::attachCaptionAudioProducer(const std::shared_ptr<Peer>& peer,
+                                      const std::shared_ptr<srv::IProducerController>& producer)
+{
+    std::lock_guard<std::mutex> lock(_captionMutex);
+    if (!_captionSession || !_captionSession->enabled() || !peer || !producer)
+        return;
+    _captionSession->addAudioProducer(peer->id(), peer->data()->displayName, producer);
+}
+
+void Room::broadcastCaption(const sfu::CaptionResult& result)
+{
+    nlohmann::json msg;
+    msg["peerId"] = result.peerId;
+    msg["displayName"] = result.displayName;
+    msg["text"] = result.text;
+    msg["isFinal"] = result.isFinal;
+    msg["lang"] = result.lang;
+
+    std::unordered_set<std::string> subs;
+    {
+        std::lock_guard<std::mutex> lock(_captionMutex);
+        if (!_captionSession)
+            return;
+        subs = _captionSession->subscribers();
+    }
+    SRV_LOGI("broadcastCaption peer=%s final=%d subs=%zu text=%s",
+             result.peerId.c_str(), result.isFinal ? 1 : 0, subs.size(), result.text.c_str());
+
+    for (const auto& peerId : subs) {
+        if (!_peerMap.contains(peerId))
+            continue;
+        auto peer = _peerMap[peerId];
+        if (peer && peer->data()->joined)
+            peer->notify("caption", msg);
+    }
+}
+
+void Room::onHandleEnableCaptions(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject)
+{
+    if (!peer->data()->joined) {
+        reject(request, 403, "Peer not yet joined");
+        return;
+    }
+
+    std::string lang = "zh";
+    if (request.contains("data") && request["data"].is_object() && request["data"].contains("lang"))
+        lang = request["data"]["lang"].get<std::string>();
+
+    {
+        std::lock_guard<std::mutex> lock(_captionMutex);
+        ensureCaptionSession();
+        _captionSession->setLanguage(lang);
+        if (!_captionSession->start()) {
+            reject(request, 500, "Failed to start caption ASR worker");
+            return;
+        }
+        _captionSession->addSubscriber(peer->id());
+
+        // Attach existing audio producers in the room.
+        auto peers = getJoinedPeers("");
+        for (const auto& kv : peers) {
+            kv.second->data()->producerControllers.for_each([this, kv](const auto& item) {
+                if (item.second && item.second->kind() == "audio")
+                    _captionSession->addAudioProducer(kv.second->id(), kv.second->data()->displayName, item.second);
+            });
+        }
+    }
+
+    nlohmann::json ok;
+    ok["enabled"] = true;
+    ok["lang"] = lang;
+    accept(request, ok);
+    SRV_LOGI("enableCaptions peer=%s lang=%s", peer->id().c_str(), lang.c_str());
+}
+
+void Room::onHandleDisableCaptions(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject)
+{
+    {
+        // stop() 内部会 join 读取线程，其回调需要 _captionMutex，
+        // 因此必须在释放该锁之后再调用 stop
+        std::shared_ptr<sfu::CaptionSession> captionSession;
+        {
+            std::lock_guard<std::mutex> lock(_captionMutex);
+            if (_captionSession) {
+                _captionSession->removeSubscriber(peer->id());
+                if (!_captionSession->hasSubscribers())
+                    captionSession = std::move(_captionSession);
+            }
+        }
+        if (captionSession)
+            captionSession->stop();
+    }
+    accept(request, {{"enabled", false}});
+}
+
+void Room::onHandleSetCaptionLanguage(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject)
+{
+    std::string lang = "zh";
+    if (request.contains("data") && request["data"].is_object() && request["data"].contains("lang"))
+        lang = request["data"]["lang"].get<std::string>();
+
+    {
+        std::lock_guard<std::mutex> lock(_captionMutex);
+        if (_captionSession)
+            _captionSession->setLanguage(lang);
+    }
+    accept(request, {{"lang", lang}});
 }
 
 void Room::onHandleGetTransportStats(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject)

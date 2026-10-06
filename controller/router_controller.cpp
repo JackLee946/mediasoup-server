@@ -519,13 +519,31 @@ namespace srv {
                                                      reqOffset);
         
         auto respData = channel->request(reqId, reqData);
-        
+
+        if (respData.empty()) {
+            SRV_LOGE("createPlainTransportController() | empty response from worker (routerId=%s)",
+                     _internal.routerId.c_str());
+            return transportController;
+        }
+
         auto message = FBS::Message::GetMessage(respData.data());
-        
+        if (!message) {
+            SRV_LOGE("createPlainTransportController() | failed to parse response message");
+            return transportController;
+        }
+
         auto response = message->data_as_Response();
-        
+        if (!response) {
+            SRV_LOGE("createPlainTransportController() | response is not a Response message");
+            return transportController;
+        }
+
         auto dumpResponse = response->body_as_PlainTransport_DumpResponse();
-        
+        if (!dumpResponse) {
+            SRV_LOGE("createPlainTransportController() | invalid PlainTransport dump response body");
+            return transportController;
+        }
+
         auto dump = parsePlainTransportDumpResponse(dumpResponse);
         
         auto plainTransportData = std::make_shared<PlainTransportData>();

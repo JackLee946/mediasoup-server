@@ -31,6 +31,11 @@ namespace srv {
 
 class VideoSharingController;
 
+namespace sfu {
+class CaptionSession;
+struct CaptionResult;
+}
+
 class Room : public std::enable_shared_from_this<Room>
 {
 public:
@@ -130,6 +135,15 @@ private:
     void onHandleProduceData(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject);
     
     void onHandleChangeDisplayName(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject);
+
+    void onHandleEnableCaptions(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject);
+    void onHandleDisableCaptions(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject);
+    void onHandleSetCaptionLanguage(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject);
+
+    void ensureCaptionSession();
+    void attachCaptionAudioProducer(const std::shared_ptr<Peer>& peer,
+                                    const std::shared_ptr<srv::IProducerController>& producer);
+    void broadcastCaption(const sfu::CaptionResult& result);
     
     void onHandleGetTransportStats(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject);
     
@@ -169,6 +183,9 @@ private:
     
     std::mutex _sharingMutex;
     std::shared_ptr<VideoSharingController> _videoSharingController;
+
+    std::mutex _captionMutex;
+    std::shared_ptr<sfu::CaptionSession> _captionSession;
     
 private:
     OATPP_COMPONENT(oatpp::Object<ConfigDto>, _appConfig);

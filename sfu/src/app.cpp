@@ -21,6 +21,7 @@
 #include "controller/statistics_controller.hpp"
 #include "controller/rooms_controller.hpp"
 #include "srv_logger.h"
+#include "srv_crash_handler.h"
 #include "app_component.hpp"
 #include "oatpp/Environment.hpp"
 #include "oatpp/network/Server.hpp"
@@ -252,6 +253,11 @@ int main(int argc, const char * argv[])
                                   "continuing with stderr only\n", logPath.c_str());
         }
     }
+
+    // Install native crash handlers (SEH/CRT/purecall/signals) so unexpected
+    // fatal errors leave a FATAL log entry and a .dmp next to the executable
+    // instead of dying silently.
+    srv::installCrashHandlers();
 
     MSEngine->init(configFile);
 

@@ -101,6 +101,7 @@ set(sources
   producer_controller.cpp
   data_producer_controller.cpp
   srv_logger.cpp
+  srv_crash_handler.cpp
 )
 
 add_library(controller

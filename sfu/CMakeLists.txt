@@ -45,6 +45,8 @@ set(sources
     src/rooms/video_sharing_controller.cpp
     src/rooms/video_producer_quality_controller.hpp
     src/rooms/video_producer_quality_controller.cpp
+    src/rooms/caption_session.hpp
+    src/rooms/caption_session.cpp
     src/utils/statistics.cpp
     src/utils/statistics.hpp
     src/utils/message.cpp
