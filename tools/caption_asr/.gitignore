@@ -1,0 +1,10 @@
+# sherpa-onnx 预编译二进制（见 CMakeLists.txt 下载提示）
+deps/sherpa-onnx-win-x64/
+deps/*.tar.bz2
+deps/sherpa-dl/
+
+# opus 解压产物（tar.gz 入库，CMake 自动解压）
+deps/opus-1.5.2/
+
+# 构建目录
+build/

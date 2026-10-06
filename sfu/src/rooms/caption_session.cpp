@@ -412,6 +412,23 @@ bool CaptionSession::ensureWorkerLocked()
     std::string ffmpeg = envOr("CAPTION_FFMPEG", "ffmpeg");
     std::string mock = envOr("CAPTION_MOCK", "1"); // default mock so VS builds work without FunASR
 
+    // C++ 原生 worker 优先探测：caption_asr.exe 与 python 脚本同目录约定。
+    // CAPTION_ASR_EXE 可显式指定 exe 路径；设为 "python" 强制走 python 脚本（回滚用）。
+    std::string nativeExe;
+    std::string asrExeOverride = envOr("CAPTION_ASR_EXE", "");
+    if (!asrExeOverride.empty()) {
+        if (asrExeOverride != "python" && asrExeOverride != "py" &&
+            std::filesystem::exists(asrExeOverride))
+            nativeExe = asrExeOverride;
+    } else {
+        auto c1 = (std::filesystem::path(exeDirHint()) / ".." / "tools" / "caption_asr.exe").lexically_normal();
+        auto c2 = std::filesystem::path(exeDirHint()) / "tools" / "caption_asr.exe";
+        if (std::filesystem::exists(c1))
+            nativeExe = c1.string();
+        else if (std::filesystem::exists(c2))
+            nativeExe = c2.string();
+    }
+
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -428,13 +445,24 @@ bool CaptionSession::ensureWorkerLocked()
     SetHandleInformation(_stdoutRead, HANDLE_FLAG_INHERIT, 0);
 
     std::ostringstream cmd;
-    cmd << "\"" << python << "\" \"" << script << "\""
-        << " --asr-url \"" << asrUrl << "\""
-        << " --ffmpeg \"" << ffmpeg << "\""
-        << " --lang " << _lang
-        << " --room \"" << _roomId << "\"";
-    if (mock == "1" || mock == "true" || mock == "TRUE")
-        cmd << " --mock";
+    if (!nativeExe.empty()) {
+        // C++ 原生 worker：接受 --asr-url/--ffmpeg 但忽略，保持参数面一致
+        cmd << "\"" << nativeExe << "\""
+            << " --asr-url \"" << asrUrl << "\""
+            << " --ffmpeg \"" << ffmpeg << "\""
+            << " --lang " << _lang
+            << " --room \"" << _roomId << "\"";
+        if (mock == "1" || mock == "true" || mock == "TRUE")
+            cmd << " --mock";
+    } else {
+        cmd << "\"" << python << "\" \"" << script << "\""
+            << " --asr-url \"" << asrUrl << "\""
+            << " --ffmpeg \"" << ffmpeg << "\""
+            << " --lang " << _lang
+            << " --room \"" << _roomId << "\"";
+        if (mock == "1" || mock == "true" || mock == "TRUE")
+            cmd << " --mock";
+    }
 
     std::string cmdLine = cmd.str();
     STARTUPINFOA si{};
