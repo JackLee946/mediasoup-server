@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 #ifdef _WIN32
@@ -33,6 +34,7 @@
 #endif
 
 #include "log.h"
+#include "sherpa-onnx/c-api/c-api.h"
 
 namespace cap {
 
@@ -151,7 +153,8 @@ RtpView parseRtp(const uint8_t* p, size_t n)
 
 } // namespace
 
-bool RtpCapture::start(const SdpAudioInfo& info, SliceHandler onSlice, std::string& errMsg)
+bool RtpCapture::start(const SdpAudioInfo& info, SliceHandler onSlice,
+                       const std::string& vadModel, std::string& errMsg)
 {
     info_ = info;
     onSlice_ = std::move(onSlice);
@@ -190,6 +193,33 @@ bool RtpCapture::start(const SdpAudioInfo& info, SliceHandler onSlice, std::stri
     // 非 Windows 平台按需实现
 #endif
 
+    // silero VAD 模型存在则启用神经网络切分（抗噪）；否则回退能量 RMS
+    if (!vadModel.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(vadModel, ec)) {
+            SherpaOnnxVadModelConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.silero_vad.model = vadModel.c_str();
+            cfg.silero_vad.threshold = 0.5f;
+            cfg.silero_vad.min_silence_duration = static_cast<float>(kSilenceCut); // 0.40 与 python 版一致
+            cfg.silero_vad.min_speech_duration = static_cast<float>(kMinSpeech);   // 0.20
+            cfg.silero_vad.max_speech_duration = static_cast<float>(kSliceMax);    // 6.0
+            cfg.silero_vad.window_size = 512;
+            cfg.sample_rate = kOutSampleRate;
+            cfg.num_threads = 1;
+            cfg.provider = "cpu";
+            cfg.debug = 0;
+            vad_ = const_cast<void*>(reinterpret_cast<const void*>(
+                SherpaOnnxCreateVoiceActivityDetector(&cfg, 30.0f)));
+            if (!vad_)
+                logf("silero vad create failed; fallback to energy vad");
+            else
+                logf("silero vad enabled model=%s", vadModel.c_str());
+        } else {
+            logf("vad model not found (%s); fallback to energy vad", vadModel.c_str());
+        }
+    }
+
     thread_ = std::thread([this]() { recvLoop(); });
     logf("rtp capture start port=%d pt=%d codec=%s/%d/%d ssrc=%u",
          info_.rtpPort, info_.payloadType, info_.codec.c_str(),
@@ -203,6 +233,11 @@ void RtpCapture::stop()
         return;
     if (thread_.joinable())
         thread_.join();
+    if (vad_) {
+        SherpaOnnxDestroyVoiceActivityDetector(
+            reinterpret_cast<const SherpaOnnxVoiceActivityDetector*>(vad_));
+        vad_ = nullptr;
+    }
 #ifdef _WIN32
     if (socket_ != ~0ull) {
         closesocket(static_cast<SOCKET>(socket_));
@@ -210,6 +245,25 @@ void RtpCapture::stop()
         WSACleanup();
     }
 #endif
+}
+
+void RtpCapture::drainVadSegments()
+{
+    if (!vad_ || !onSlice_)
+        return;
+    auto* vad = reinterpret_cast<const SherpaOnnxVoiceActivityDetector*>(vad_);
+    while (!SherpaOnnxVoiceActivityDetectorEmpty(vad)) {
+        const SherpaOnnxSpeechSegment* seg = SherpaOnnxVoiceActivityDetectorFront(vad);
+        if (!seg)
+            break;
+        // <0.1s 丢弃，与 python 版一致
+        if (seg->samples && seg->n >= 1600) {
+            std::vector<float> slice(seg->samples, seg->samples + seg->n);
+            onSlice_(std::move(slice));
+        }
+        SherpaOnnxDestroySpeechSegment(seg);
+        SherpaOnnxVoiceActivityDetectorPop(vad);
+    }
 }
 
 void RtpCapture::recvLoop()
@@ -274,6 +328,20 @@ void RtpCapture::recvLoop()
             logf("opus_decode failed %d (payload %zu)", samples, r.payloadLen);
             continue;
         }
+
+        if (vad_) {
+            // silero VAD 切分：喂入解码样本（内部按 512 样本窗口推理）
+            std::vector<float> chunk(static_cast<size_t>(samples));
+            for (int i = 0; i < samples; ++i)
+                chunk[static_cast<size_t>(i)] =
+                    static_cast<float>(pcm[static_cast<size_t>(i)]) / 32768.0f;
+            SherpaOnnxVoiceActivityDetectorAcceptWaveform(
+                reinterpret_cast<const SherpaOnnxVoiceActivityDetector*>(vad_),
+                chunk.data(), samples);
+            drainVadSegments();
+            continue;
+        }
+
         double dur = samples / static_cast<double>(kOutSampleRate);
 
         // RMS 能量（与 python 一致：s/32768 后求均方根）

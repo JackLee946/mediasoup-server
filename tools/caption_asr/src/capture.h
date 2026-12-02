@@ -1,7 +1,8 @@
 /************************************************************************
 * @FileName: capture.h
-* @Desc    : RTP 接收（WinSock）+ opus 解码(16k mono) + 能量 VAD 切分
+* @Desc    : RTP 接收（WinSock）+ opus 解码(16k mono) + VAD 切分
 *            替代 python 版的 PyAV/ffmpeg 采集链路
+*            切分优先 silero VAD（神经网絡抗噪），模型缺失回退能量 RMS
 *************************************************************************/
 
 #pragma once
@@ -41,17 +42,22 @@ public:
     RtpCapture(const RtpCapture&) = delete;
     RtpCapture& operator=(const RtpCapture&) = delete;
 
-    bool start(const SdpAudioInfo& info, SliceHandler onSlice, std::string& errMsg);
+    // vadModel: silero_vad.onnx 路径；文件存在则启用 silero VAD 切分，
+    // 否则回退能量 RMS 切分（与 python 版行为一致）
+    bool start(const SdpAudioInfo& info, SliceHandler onSlice,
+               const std::string& vadModel, std::string& errMsg);
     void stop();
 
 private:
     void recvLoop();
+    void drainVadSegments();
 
     SdpAudioInfo info_;
     SliceHandler onSlice_;
     std::atomic<bool> stopping_{ false };
     std::thread thread_;
     uintptr_t socket_ = ~0ull; // SOCKET
+    void* vad_ = nullptr;      // SherpaOnnxVoiceActivityDetector（不透明指针）
 };
 
 } // namespace cap

@@ -12,9 +12,9 @@
 *   - add {peerId, displayName, sdpPath}   无 sdpPath 时进入 mock
 *   - remove {peerId}
 *   - quit
-* 引擎: mock | sensevoice（SenseVoice 切片 + 能量 VAD + 标点 + 清洗）
+* 引擎: mock | sensevoice（SenseVoice 切片 + silero VAD/能量 VAD + 标点 + 清洗）
 * 兼容参数: --lang --room --mock --engine --asr-url --ffmpeg
-*           --sensevoice-model --sherpa-punct --num-threads
+*           --sensevoice-model --sherpa-punct --silero-vad --num-threads
 *************************************************************************/
 
 #include <algorithm>
@@ -236,6 +236,7 @@ public:
     std::string ffmpeg = "ffmpeg";
     std::string sensevoiceDir;
     std::string punctDir;
+    std::string vadModel;
     int numThreads = 4;
 
     // 引擎懒加载（多流共享；与 python Worker.get_sensevoice 一致）
@@ -383,7 +384,7 @@ bool StreamSession::start(std::string& errMsg)
 
     capture_ = std::make_unique<cap::RtpCapture>();
     if (!capture_->start(info, [this](std::vector<float>&& slice) { recQueue_.push(std::move(slice)); },
-                         errMsg)) {
+                         worker_.vadModel, errMsg)) {
         recQueue_.stop();
         capture_.reset();
         started_ = false;
@@ -465,6 +466,9 @@ int main(int argc, char** argv)
                                       "E:\\git\\sherpa-local\\models\\sensevoice");
     std::string punctDir = envOr("CAPTION_SHERPA_PUNCT",
                                  "E:\\git\\sherpa-local\\models\\punctuation-zh-en");
+    // silero VAD 模型：存在则启用神经网络切分；"none" 关闭（回退能量 RMS）
+    std::string vadModel = envOr("CAPTION_SILERO_VAD",
+                                 "E:\\git\\sherpa-local\\models\\silero_vad.onnx");
     int numThreads = std::atoi(envOr("CAPTION_NUM_THREADS", "4").c_str());
     if (numThreads <= 0)
         numThreads = 4;
@@ -498,6 +502,8 @@ int main(int argc, char** argv)
             next();
         else if (a == "--sherpa-punct")
             punctDir = next();
+        else if (a == "--silero-vad")
+            vadModel = next();
         else if (a == "--num-threads")
             numThreads = std::atoi(next().c_str());
     }
@@ -510,8 +516,12 @@ int main(int argc, char** argv)
     w.lang = lang;
     w.mock = mockArg || envFlagTrue("CAPTION_MOCK");
     w.engine = engineArg.empty() ? "funasr" : toLower(engineArg);
+    if (vadModel == "none" || vadModel == "off")
+        vadModel.clear();
+
     w.sensevoiceDir = sensevoiceDir;
     w.punctDir = punctDir;
+    w.vadModel = vadModel;
     w.numThreads = numThreads;
 
     cap::logf("ready room=%s lang=%s mock=%d", room.c_str(), w.lang.c_str(), w.mock ? 1 : 0);
