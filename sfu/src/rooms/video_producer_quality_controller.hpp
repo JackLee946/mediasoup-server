@@ -9,6 +9,7 @@
 
 #pragma once
 #include <mutex>
+#include <string>
 #include "threadsafe_unordered_map.hpp"
 
 class VideoProducerQualityController {

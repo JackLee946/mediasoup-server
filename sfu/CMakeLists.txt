@@ -169,11 +169,29 @@ target_link_libraries(${PROJECT_NAME}
     dl
 )
 else ()
+# Linux/web 分支：本工程产出的三个静态库路径。
+# Windows 下 make 输出到 build/RELEASE/（CMAKE_BUILD_TYPE），而 Linux 的
+# Makefile 生成器把归档文件放到 build/bin/。这里自动探测，避免写死某一个平台。
+foreach(_cand "bin" "${CMAKE_BUILD_TYPE}" "RELEASE")
+    if(NOT _cand)
+        continue()
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../build/${_cand}/libwebrtc.a")
+        set(KOOM_BUILD_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/${_cand}")
+        break()
+    endif()
+endforeach()
+if(NOT KOOM_BUILD_LIB_DIR)
+    # 探测失败时退回 bin，让链接阶段报出清晰的路径错误
+    set(KOOM_BUILD_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/bin")
+endif()
+message(STATUS "sfu: worker/controller/libwebrtc from ${KOOM_BUILD_LIB_DIR}")
+
 target_link_libraries(${PROJECT_NAME}
     -Wl,--start-group
-    ${CMAKE_CURRENT_SOURCE_DIR}/../build/${CMAKE_BUILD_TYPE}/libwebrtc.a
-    ${CMAKE_CURRENT_SOURCE_DIR}/../build/${CMAKE_BUILD_TYPE}/libworker.a
-    ${CMAKE_CURRENT_SOURCE_DIR}/../build/${CMAKE_BUILD_TYPE}/libcontroller.a
+    ${KOOM_BUILD_LIB_DIR}/libwebrtc.a
+    ${KOOM_BUILD_LIB_DIR}/libworker.a
+    ${KOOM_BUILD_LIB_DIR}/libcontroller.a
     ${PROJECT_LIB_DIR}/liburing.a
     ${PROJECT_LIB_DIR}/oatpp-1.4.0/liboatpp-websocket.a
     ${PROJECT_LIB_DIR}/oatpp-1.4.0/liboatpp.a
