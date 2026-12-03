@@ -21,6 +21,7 @@
 #include <windows.h>
 #else
 #include <cstdio>
+#include <sys/types.h>
 #endif
 
 namespace srv {
@@ -112,7 +113,9 @@ private:
     HANDLE _stdinWrite{nullptr};
     HANDLE _stdoutRead{nullptr};
 #else
-    FILE* _workerPipe{nullptr};
+    pid_t _workerPid{-1};
+    int _stdinWrite{-1};
+    int _stdoutRead{-1};
 #endif
 
     static std::atomic<int> _nextPort;

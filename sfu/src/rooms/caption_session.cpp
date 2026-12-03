@@ -9,6 +9,15 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <vector>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "nlohmann/json.hpp"
 #include "srv_logger.h"
@@ -49,6 +58,12 @@ std::string exeDirHint()
     std::filesystem::path p(path);
     return p.parent_path().string();
 #else
+    char path[4096] = {};
+    ssize_t n = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n > 0) {
+        path[n] = '\0';
+        return std::filesystem::path(path).parent_path().string();
+    }
     return ".";
 #endif
 }
@@ -388,8 +403,18 @@ bool CaptionSession::writeWorkerJson(const std::string& jsonLine)
     DWORD written = 0;
     return WriteFile(_stdinWrite, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) != 0;
 #else
-    if (!_workerPipe) return false;
-    return fputs(line.c_str(), _workerPipe) >= 0 && fflush(_workerPipe) == 0;
+    if (_stdinWrite < 0) return false;
+    size_t off = 0;
+    while (off < line.size()) {
+        ssize_t n = ::write(_stdinWrite, line.data() + off, line.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
 #endif
 }
 
@@ -531,10 +556,123 @@ bool CaptionSession::ensureWorkerLocked()
     writeWorkerJson(cfg.dump());
     return true;
 #else
-    if (_workerPipe) return true;
-    // Non-Windows: use popen bidirectional is awkward; require named helper later.
-    SRV_LOGE("CaptionSession: non-Windows worker spawn not implemented in this build");
-    return false;
+    if (_workerPid > 0) return true;
+
+    std::string asrUrl = envOr("CAPTION_ASR_URL", "ws://127.0.0.1:10095/");
+    std::string ffmpeg = envOr("CAPTION_FFMPEG", "ffmpeg");
+    std::string mock = envOr("CAPTION_MOCK", "1"); // 与 Windows 一致：默认假字幕，便于无模型环境跑通
+
+    // worker 探测顺序：CAPTION_ASR_EXE → <exe目录>/../tools/caption_asr
+    //                → <exe目录>/tools/caption_asr → <exe目录>/caption_asr
+    std::string workerExe;
+    std::string asrExeOverride = envOr("CAPTION_ASR_EXE", "");
+    if (!asrExeOverride.empty() && std::filesystem::exists(asrExeOverride)) {
+        workerExe = asrExeOverride;
+    } else {
+        const std::filesystem::path exeDir(exeDirHint());
+        const std::filesystem::path candidates[] = {
+            (exeDir / ".." / "tools" / "caption_asr").lexically_normal(),
+            exeDir / "tools" / "caption_asr",
+            exeDir / "caption_asr",
+        };
+        for (const auto& c : candidates) {
+            if (std::filesystem::exists(c)) {
+                workerExe = c.string();
+                break;
+            }
+        }
+    }
+    if (workerExe.empty()) {
+        SRV_LOGE("CaptionSession[%s]: caption_asr not found (set CAPTION_ASR_EXE)", _roomId.c_str());
+        return false;
+    }
+
+    std::vector<std::string> args;
+    args.push_back(workerExe);
+    args.push_back("--asr-url");
+    args.push_back(asrUrl);
+    args.push_back("--ffmpeg");
+    args.push_back(ffmpeg);
+    args.push_back("--lang");
+    args.push_back(_lang);
+    args.push_back("--room");
+    args.push_back(_roomId);
+    const bool useMock = (mock == "1" || mock == "true" || mock == "TRUE");
+    if (useMock)
+        args.push_back("--mock");
+
+    // worker 的 stderr 落独立文件，便于排查（与 Windows 的 caption_worker.log 对齐）
+    std::string errLogPath;
+    {
+        std::error_code ec;
+        auto dir = std::filesystem::temp_directory_path(ec);
+        if (dir.empty())
+            dir = std::filesystem::path("/tmp");
+        errLogPath = (dir / ("caption_worker_" + _roomId + ".log")).string();
+    }
+
+    int inPipe[2] = { -1, -1 };  // sfu → worker stdin
+    int outPipe[2] = { -1, -1 }; // worker stdout → sfu
+    if (::pipe(inPipe) != 0) {
+        SRV_LOGE("CaptionSession[%s]: pipe failed err=%d", _roomId.c_str(), errno);
+        return false;
+    }
+    if (::pipe(outPipe) != 0) {
+        SRV_LOGE("CaptionSession[%s]: pipe failed err=%d", _roomId.c_str(), errno);
+        ::close(inPipe[0]);
+        ::close(inPipe[1]);
+        return false;
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        SRV_LOGE("CaptionSession[%s]: fork failed err=%d", _roomId.c_str(), errno);
+        ::close(inPipe[0]);
+        ::close(inPipe[1]);
+        ::close(outPipe[0]);
+        ::close(outPipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        // 子进程：只做 dup2/close/execv（多线程 fork 后避免非异步信号安全调用）
+        ::dup2(inPipe[0], STDIN_FILENO);
+        ::dup2(outPipe[1], STDOUT_FILENO);
+        int errFd = ::open(errLogPath.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
+        if (errFd >= 0) {
+            ::dup2(errFd, STDERR_FILENO);
+            ::close(errFd);
+        }
+        ::close(inPipe[0]);
+        ::close(inPipe[1]);
+        ::close(outPipe[0]);
+        ::close(outPipe[1]);
+        std::vector<char*> argv;
+        for (auto& a : args)
+            argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(workerExe.c_str(), argv.data());
+        ::execvp(workerExe.c_str(), argv.data());
+        _exit(127);
+    }
+
+    ::close(inPipe[0]);
+    ::close(outPipe[1]);
+    _stdinWrite = inPipe[1];
+    _stdoutRead = outPipe[0];
+    _workerPid = pid;
+    SRV_LOGI("CaptionSession[%s]: ASR worker spawned pid=%d exe=%s",
+             _roomId.c_str(), static_cast<int>(pid), workerExe.c_str());
+    _readerRunning = true;
+    _readerThread = std::thread([this]() { readerLoop(); });
+
+    nlohmann::json cfg;
+    cfg["cmd"] = "config";
+    cfg["lang"] = _lang;
+    cfg["asrUrl"] = asrUrl;
+    cfg["ffmpeg"] = ffmpeg;
+    cfg["mock"] = useMock;
+    writeWorkerJson(cfg.dump());
+    return true;
 #endif
 }
 
@@ -551,6 +689,29 @@ void CaptionSession::stopProcessLocked()
         CloseHandle(_proc);
         _proc = nullptr;
     }
+#else
+    // 关闭 stdin 让 worker 读到 EOF 后自行退出；2s 未退则 SIGTERM
+    if (_stdinWrite >= 0) {
+        ::close(_stdinWrite);
+        _stdinWrite = -1;
+    }
+    if (_workerPid > 0) {
+        int status = 0;
+        bool exited = false;
+        for (int i = 0; i < 20; ++i) {
+            pid_t r = ::waitpid(_workerPid, &status, WNOHANG);
+            if (r == _workerPid || r < 0) {
+                exited = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!exited) {
+            ::kill(_workerPid, SIGTERM);
+            ::waitpid(_workerPid, &status, 0);
+        }
+        _workerPid = -1;
+    }
 #endif
 }
 
@@ -564,9 +725,10 @@ void CaptionSession::stopWorkerLocked()
         _stdoutRead = nullptr;
     }
 #else
-    if (_workerPipe) {
-        pclose(_workerPipe);
-        _workerPipe = nullptr;
+    stopProcessLocked();
+    if (_stdoutRead >= 0) {
+        ::close(_stdoutRead);
+        _stdoutRead = -1;
     }
 #endif
 }
@@ -577,15 +739,8 @@ void CaptionSession::readerLoop()
     char chunk[512];
     SRV_LOGI("CaptionSession[%s]: readerLoop start", _roomId.c_str());
 
-#ifdef _WIN32
-    while (_readerRunning && _stdoutRead) {
-        DWORD n = 0;
-        if (!ReadFile(_stdoutRead, chunk, sizeof(chunk), &n, nullptr) || n == 0) {
-            SRV_LOGI("CaptionSession[%s]: readerLoop ReadFile ended err=%lu running=%d",
-                     _roomId.c_str(), GetLastError(), _readerRunning ? 1 : 0);
-            break;
-        }
-        buffer.append(chunk, chunk + n);
+    // 按行解析 worker 输出（平台无关）
+    auto consumeLines = [this, &buffer]() {
         size_t pos;
         while ((pos = buffer.find('\n')) != std::string::npos) {
             std::string line = buffer.substr(0, pos);
@@ -615,9 +770,34 @@ void CaptionSession::readerLoop()
                          _roomId.c_str(), line.substr(0, 120).c_str());
             }
         }
+    };
+
+#ifdef _WIN32
+    while (_readerRunning && _stdoutRead) {
+        DWORD n = 0;
+        if (!ReadFile(_stdoutRead, chunk, sizeof(chunk), &n, nullptr) || n == 0) {
+            SRV_LOGI("CaptionSession[%s]: readerLoop ReadFile ended err=%lu running=%d",
+                     _roomId.c_str(), GetLastError(), _readerRunning ? 1 : 0);
+            break;
+        }
+        buffer.append(chunk, chunk + n);
+        consumeLines();
     }
-    SRV_LOGI("CaptionSession[%s]: readerLoop exit (running=%d)", _roomId.c_str(), _readerRunning ? 1 : 0);
+#else
+    while (_readerRunning && _stdoutRead >= 0) {
+        ssize_t n = ::read(_stdoutRead, chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            SRV_LOGI("CaptionSession[%s]: readerLoop read ended err=%d running=%d",
+                     _roomId.c_str(), errno, _readerRunning ? 1 : 0);
+            break;
+        }
+        buffer.append(chunk, chunk + static_cast<size_t>(n));
+        consumeLines();
+    }
 #endif
+    SRV_LOGI("CaptionSession[%s]: readerLoop exit (running=%d)", _roomId.c_str(), _readerRunning ? 1 : 0);
 }
 
 } // namespace sfu

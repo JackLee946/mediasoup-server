@@ -20,16 +20,18 @@
 #include <filesystem>
 #include <fstream>
 
+#include <opus/opus.h>
+
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
-
-#include <opus/opus.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -189,8 +191,29 @@ bool RtpCapture::start(const SdpAudioInfo& info, SliceHandler onSlice,
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
     socket_ = static_cast<uintptr_t>(s);
 #else
-    socket_ = static_cast<uintptr_t>(socket(AF_INET, SOCK_DGRAM, 0));
-    // 非 Windows 平台按需实现
+    int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) {
+        errMsg = "socket failed err=" + std::to_string(errno);
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(info_.rtpPort));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        errMsg = "bind " + std::to_string(info_.rtpPort) + " failed err=" + std::to_string(errno);
+        ::close(s);
+        return false;
+    }
+    // 500ms 超时轮询停止标志
+    timeval tmo{};
+    tmo.tv_sec = 0;
+    tmo.tv_usec = 500 * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo));
+    // 收包缓冲加大，避免识别高峰期丢包
+    int rcvBuf = 512 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+    socket_ = static_cast<uintptr_t>(s);
 #endif
 
     // silero VAD 模型存在则启用神经网络切分（抗噪）；否则回退能量 RMS
@@ -244,6 +267,11 @@ void RtpCapture::stop()
         socket_ = ~0ull;
         WSACleanup();
     }
+#else
+    if (socket_ != static_cast<uintptr_t>(~0ull)) {
+        ::close(static_cast<int>(socket_));
+        socket_ = static_cast<uintptr_t>(~0ull);
+    }
 #endif
 }
 
@@ -268,7 +296,6 @@ void RtpCapture::drainVadSegments()
 
 void RtpCapture::recvLoop()
 {
-#ifdef _WIN32
     OpusDecoder* dec = opus_decoder_create(kOutSampleRate, kOutChannels, nullptr);
     if (!dec) {
         logf("opus_decoder_create failed");
@@ -299,11 +326,12 @@ void RtpCapture::recvLoop()
     };
 
     sockaddr_in from{};
-    int fromLen = sizeof(from);
     while (!stopping_.load(std::memory_order_relaxed)) {
-        int n = recvfrom(static_cast<SOCKET>(socket_), reinterpret_cast<char*>(pkt.data()),
-                         static_cast<int>(pkt.size()), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
-        fromLen = sizeof(from);
+        int n = 0;
+#ifdef _WIN32
+        int fromLen = sizeof(from);
+        n = recvfrom(static_cast<SOCKET>(socket_), reinterpret_cast<char*>(pkt.data()),
+                     static_cast<int>(pkt.size()), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (n <= 0) {
             int err = WSAGetLastError();
             if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK)
@@ -311,6 +339,19 @@ void RtpCapture::recvLoop()
             logf("recvfrom failed err=%d", err);
             break;
         }
+#else
+        socklen_t fromLen = sizeof(from);
+        ssize_t got = ::recvfrom(static_cast<int>(socket_), pkt.data(), pkt.size(), 0,
+                                 reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (got < 0) {
+            // SO_RCVTIMEO 超时或信号中断：继续轮询停止标志
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                continue;
+            logf("recvfrom failed err=%d", errno);
+            break;
+        }
+        n = static_cast<int>(got);
+#endif
         if (n < 12)
             continue;
 
@@ -389,7 +430,6 @@ void RtpCapture::recvLoop()
     // 退出时丢弃未完成的缓冲（与 python stop 行为一致）
     opus_decoder_destroy(dec);
     logf("rtp capture exit port=%d", info_.rtpPort);
-#endif
 }
 
 } // namespace cap

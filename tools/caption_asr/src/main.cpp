@@ -22,6 +22,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -36,9 +37,9 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
-#ifdef _WIN32
 #include <windows.h>
 #endif
 
@@ -78,6 +79,7 @@ bool writeStdoutLine(const std::string& line)
     std::string out = line;
     if (out.empty() || out.back() != '\n')
         out.push_back('\n');
+#ifdef _WIN32
     size_t off = 0;
     while (off < out.size()) {
         DWORD written = 0;
@@ -88,6 +90,11 @@ bool writeStdoutLine(const std::string& line)
         off += written;
     }
     return true;
+#else
+    // 管道场景写入后立即 flush，保证 sfu 端按行及时读取
+    return std::fwrite(out.data(), 1, out.size(), stdout) == out.size() &&
+           std::fflush(stdout) == 0;
+#endif
 }
 
 void emitCaption(const std::string& peerId, const std::string& displayName,
@@ -459,16 +466,23 @@ int main(int argc, char** argv)
 #endif
 
     // ---- 参数（与 python argparse 兼容，未知参数忽略）----
+    // 模型默认根目录（可用 CAPTION_SENSEVOICE_MODEL / CAPTION_SHERPA_PUNCT /
+    // CAPTION_SILERO_VAD 单独覆盖）
+#ifdef _WIN32
+    constexpr const char* kDefaultModelRoot = "E:\\git\\sherpa-local\\models";
+#else
+    constexpr const char* kDefaultModelRoot = "./models";
+#endif
     std::string lang = "zh";
     std::string room;
     std::string engineArg = envOr("CAPTION_ENGINE", "funasr");
     std::string sensevoiceDir = envOr("CAPTION_SENSEVOICE_MODEL",
-                                      "E:\\git\\sherpa-local\\models\\sensevoice");
+                                      std::string(kDefaultModelRoot) + "/sensevoice");
     std::string punctDir = envOr("CAPTION_SHERPA_PUNCT",
-                                 "E:\\git\\sherpa-local\\models\\punctuation-zh-en");
+                                 std::string(kDefaultModelRoot) + "/punctuation-zh-en");
     // silero VAD 模型：存在则启用神经网络切分；"none" 关闭（回退能量 RMS）
     std::string vadModel = envOr("CAPTION_SILERO_VAD",
-                                 "E:\\git\\sherpa-local\\models\\silero_vad.onnx");
+                                 std::string(kDefaultModelRoot) + "/silero_vad.onnx");
     int numThreads = std::atoi(envOr("CAPTION_NUM_THREADS", "4").c_str());
     if (numThreads <= 0)
         numThreads = 4;
