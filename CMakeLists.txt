@@ -233,4 +233,10 @@ add_subdirectory(worker)
 add_subdirectory(controller)
 add_subdirectory(sfu)
 
+# 语音转文字引擎（caption_asr.exe）：随主解决方案一起构建
+# 产物与 sfu.exe 同目录（vc2019/bin/Release），依赖见 tools/caption_asr/CMakeLists.txt
+if(WIN32)
+  add_subdirectory(tools/caption_asr)
+endif()
+
 add_dependencies(sfu controller worker webrtc)
