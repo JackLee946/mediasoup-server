@@ -513,6 +513,21 @@ void Room::createDataConsumer(const std::shared_ptr<Peer>& dataConsumerPeer, con
     try {
         auto options = std::make_shared<srv::DataConsumerOptions>();
         options->dataProducerId = dataProducerController->id();
+
+        // Carry the producer's SCTP reliability settings over to the consumer.
+        //
+        // consumeData() in abstract_transport_controller.cpp copies
+        // ordered / maxPacketLifeTime / maxRetransmits from these options over
+        // the producer's own values. DataConsumerOptions has no defaults, so
+        // leaving them unset overwrote everything with 0 -> the consumer was
+        // always created as unordered / no-retransmit, regardless of what the
+        // client asked for. For remote-control input (mouse/keyboard events)
+        // that means out-of-order delivery and silently dropped clicks.
+        const auto& producerSctp = dataProducerController->sctpStreamParameters();
+        options->ordered = producerSctp.ordered;
+        options->maxPacketLifeTime = producerSctp.maxPacketLifeTime;
+        options->maxRetransmits = producerSctp.maxRetransmits;
+
         dataConsumerController = transportController->consumeData(options);
     }
     catch (const char* error) {
@@ -991,6 +1006,63 @@ void Room::onHandleConnectWebRtcTransport(const std::shared_ptr<Peer>& peer, con
     transportController->connect(connectParams);
     
     accept(request, {});
+
+    // ---- 为"后进房"的 peer 补建 consumer ----
+    //
+    // 背景：Room::join 里有一段为已有 producer 补建 consumer 的代码，但它跑在
+    // join 的同步流程里。此刻客户端还没 createTransport，createConsumer() 里
+    // 那句 `t->appData()["consuming"] == true` 找不到任何 transport，于是直接
+    // return —— 静默失败。而 producer 侧的转发只在 produce 当时做一次
+    // （onHandleSharingProduce 末尾的 for (peers) createConsumer(...)）。
+    //
+    // 结果：被控端先推流、主控端后进房时，主控端永远拿不到 video consumer，
+    // 画面全黑，重连多少次都不会好。客户端侧唯一能自救的办法是重推屏幕流，
+    // 但那会经过 RTCCore 的 stopScreenCapture()，而它内部会强制重新打开摄像头，
+    // 于是多推一路 camera-track，反而让主控端可能绑到摄像头画面上。
+    //
+    // 修在这里最干净：consuming transport 是在 connectWebRtcTransport 之后才
+    // 真正可用的，此时把房间里已有的 producer 逐个补上 consumer。
+    const bool isConsuming =
+        transportController->appData().contains("consuming")
+        && transportController->appData()["consuming"].is_boolean()
+        && transportController->appData()["consuming"].get<bool>();
+    if (isConsuming) {
+        auto joinedPeers = getJoinedPeers(peer->id());
+        int created = 0;
+        for (const auto& kv : joinedPeers) {
+            const auto& producerPeer = kv.second;
+            producerPeer->data()->producerControllers.for_each(
+                [&](const auto& ikv) {
+                    const auto& producerController = ikv.second;
+                    if (!producerController || producerController->closed()) {
+                        return;
+                    }
+                    SRV_LOGD("createWebRtcTransport: backfilling consumer for existing "
+                             "producer %s (peer %s -> consumer peer %s)",
+                             producerController->id().c_str(),
+                             producerPeer->id().c_str(), peer->id().c_str());
+                    this->createConsumer(peer, producerPeer, producerController);
+                    ++created;
+                });
+        }
+        // 屏幕共享走独立的 controller（appData.sharing），不在 producerControllers
+        // 里，需要单独补一次。
+        {
+            std::lock_guard<std::mutex> lock(_sharingMutex);
+            if (_videoSharingController->attached() && !_videoSharingController->closed()) {
+                auto sharingProducer = _videoSharingController->producerController();
+                if (sharingProducer && !sharingProducer->closed()) {
+                    SRV_LOGD("createWebRtcTransport: backfilling consumer for sharing "
+                             "producer %s -> consumer peer %s",
+                             sharingProducer->id().c_str(), peer->id().c_str());
+                    createConsumer(peer, _videoSharingController->peer(), sharingProducer);
+                    ++created;
+                }
+            }
+        }
+        SRV_LOGD("createWebRtcTransport: backfill done, %d consumer(s) requested for peer %s",
+                 created, peer->id().c_str());
+    }
 }
 
 void Room::onHandleRestartIce(const std::shared_ptr<Peer>& peer, const nlohmann::json& request, AcceptFunc& accept, RejectFunc& reject)
@@ -1224,7 +1296,16 @@ void Room::onHandleSharingProduce(const std::shared_ptr<Peer>& peer, const nlohm
     options->kind = kind;
     options->rtpParameters = rtpParameters;
     options->appData = appData;
-    options->keyFrameRequestDelay = 5000;
+    // Sharing (screen) producers: shorten the keyframe-request throttle.
+    //
+    // mediasoup drops keyframe requests that arrive within
+    // keyFrameRequestDelay of the previous one. The default of 5000 ms is fine
+    // for a camera, but a screen-share viewer that joins late (or whose window
+    // was just uncovered) sits on a black frame until the next scheduled IDR.
+    // Remote desktop reconnects/retargets far more often than a video call, so
+    // 800 ms keeps recovery snappy without letting a buggy client flood the
+    // encoder with PLIs.
+    options->keyFrameRequestDelay = 800;
 
     nlohmann::json jrtpParameters = options->rtpParameters;
     
@@ -1353,8 +1434,16 @@ void Room::onHandleCloseProducer(const std::shared_ptr<Peer>& peer, const nlohma
     
     {
         std::lock_guard<std::mutex> lock(_sharingMutex);
-        if (_videoSharingController->producerController()->id() == producerId) {
-            producerConstroller = _videoSharingController->producerController();
+        // producerController() returns null while nothing is being shared (or
+        // after detach). The old code dereferenced it unconditionally, so any
+        // closeProducer whose id did not match a normal producer crashed the
+        // SFU (on Windows the worker runs in-process, so the crash takes the
+        // whole server down). Remote-desktop clients open/close the screen
+        // producer frequently and may re-send closeProducer, which makes this
+        // path easy to hit.
+        const auto sharingProducer = _videoSharingController->producerController();
+        if (sharingProducer && sharingProducer->id() == producerId) {
+            producerConstroller = sharingProducer;
             producerConstroller->close();
             _videoSharingController->detach();
             accept(request, {});

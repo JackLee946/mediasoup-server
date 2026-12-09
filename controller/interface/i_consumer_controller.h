@@ -25,13 +25,22 @@ namespace srv {
     {
         /**
          * The spatial layer index (from 0 to N).
+         *
+         * Must default to 0: ConsumerOptions::preferredLayers is a plain member
+         * and createNewConsumer() does not always fill it in. Without these
+         * initialisers the value was uninitialised heap memory, which then
+         * flowed into VideoProducerQualityController::getMaxDesiredQ() and got
+         * sent to the publisher as a garbage `desiredQ`
+         * (observed 1299720432 on a real deployment). Clients that honour
+         * desiredQ then pinned their encoder at ~30 kbps, so the remote-desktop
+         * session never delivered a single frame.
          */
-        int32_t spatialLayer;
+        int32_t spatialLayer = 0;
 
         /**
          * The temporal layer index (from 0 to N).
          */
-        int32_t temporalLayer;
+        int32_t temporalLayer = 0;
     };
 
     struct ConsumerOptions
