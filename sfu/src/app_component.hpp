@@ -14,6 +14,7 @@
 #include <string>
 #include "dto/config.hpp"
 #include "utils/statistics.hpp"
+#include "auth/auth_service.hpp"
 #include "oatpp/Environment.hpp"
 #include "oatpp-openssl/server/ConnectionProvider.hpp"
 #include "oatpp/web/server/interceptor/RequestInterceptor.hpp"
@@ -170,6 +171,66 @@ public:
      */
     OATPP_CREATE_COMPONENT(std::shared_ptr<Statistics>, statistics)([] {
         return std::make_shared<Statistics>();
+    }());
+
+    /**
+     *  手机号验证码登录服务（Mock / Firebase 二选一，由 config.json 的 auth.provider 决定）
+     *  必须在 lobby 之前创建：Lobby 构造时会取它做进房鉴权。
+     */
+    OATPP_CREATE_COMPONENT(std::shared_ptr<srv::auth::AuthService>, authService)([] {
+        auto params = MSConfig->params();
+        if (!params) {
+            throw std::runtime_error("MSConfig params is null when creating AuthService");
+        }
+        return std::make_shared<srv::auth::AuthService>(
+            srv::auth::parseAuthConfig(params->raw));
+    }());
+
+    /**
+     *  设备注册表（同账号多设备列表）。
+     *
+     *  数据库路径取自 config.json 的 auth.devicesDbFile，默认 ./devices.db
+     *  （相对 SFU 进程工作目录）。打开失败不影响 SFU 启动 —— 设备列表是
+     *  附加功能，接口会回 503，远控本身照常可用。
+     */
+    OATPP_CREATE_COMPONENT(std::shared_ptr<srv::auth::DeviceRegistry>, deviceRegistry)([] {
+        auto reg = std::make_shared<srv::auth::DeviceRegistry>();
+        std::string path = "./devices.db";
+        try {
+            auto params = MSConfig->params();
+            if (params && params->raw.contains("auth")
+                && params->raw["auth"].contains("devicesDbFile")
+                && params->raw["auth"]["devicesDbFile"].is_string()) {
+                path = params->raw["auth"]["devicesDbFile"].get<std::string>();
+            }
+        } catch (...) {
+            // 配置缺失就用默认路径，不要因为读配置把进程搞崩
+        }
+        if (!reg->open(path)) {
+            SRV_LOGE("[DeviceRegistry] open failed: %s (device list API will return 503)",
+                     path.c_str());
+        }
+        return reg;
+    }());
+
+    /**
+     *  后台管理配置（config.json 的 "admin" 节点）
+     *  与 AuthService 一样从 params->raw 里取，避免改动与上游同步的配置结构。
+     */
+    OATPP_CREATE_COMPONENT(std::shared_ptr<srv::auth::AdminConfig>, adminConfig)([] {
+        srv::auth::AdminConfig cfg;
+        auto params = MSConfig->params();
+        if (params) {
+            cfg = srv::auth::parseAdminConfig(params->raw);
+        }
+        if (cfg.enabled && cfg.token.empty()) {
+            SRV_LOGW("[Admin] admin.enabled=true but admin.token is empty — "
+                     "the web console and /api/admin/* will reject every request. "
+                     "Set admin.token in config.json or the ADMIN_TOKEN env var.");
+        } else if (cfg.usable()) {
+            SRV_LOGI("[Admin] web console enabled at /admin/ (root=%s)", cfg.root.c_str());
+        }
+        return std::make_shared<srv::auth::AdminConfig>(cfg);
     }());
 
     /**

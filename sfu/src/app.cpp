@@ -20,6 +20,10 @@
 #include "config.h"
 #include "controller/statistics_controller.hpp"
 #include "controller/rooms_controller.hpp"
+#include "controller/auth_controller.hpp"
+#include "controller/device_controller.hpp"
+#include "controller/admin_controller.hpp"
+#include "controller/static_files_controller.hpp"
 #include "srv_logger.h"
 #include "srv_crash_handler.h"
 #include "app_component.hpp"
@@ -98,12 +102,56 @@ void run(const oatpp::base::CommandLineArguments& cmdArgs)
     /* Get router component */
     OATPP_COMPONENT(std::shared_ptr<oatpp::web::server::HttpRouter>, router);
 
-    /* Create RoomsController and add all of its endpoints to router */
-    auto rc = std::make_shared<RoomsController>();
-    router->addController(rc);
+    /*
+     * 路由注册顺序有讲究：oatpp 的 Router::getRoute() 是按声明顺序线性遍历、
+     * 返回第一个匹配项，而 RoomsController 的 "GET /*" 是 tail 通配，
+     * 会吞掉一切 GET 路径。所以精确路径的控制器必须注册在它之前，
+     * 否则 GET /api/auth/provider 会被当成 WebSocket 握手（返回 400）。
+     *
+     * 顺序约定：
+     *   auth → device → statistics → admin → static(/admin/*) → rooms(GET /*)
+     *
+     * static 必须排在 statistics **之后**：统计接口的默认路径就是
+     * "admin/stats.json"（见本文件 appConfig 的 statisticsUrl），
+     * 若 static 在前，"GET /admin/*" 会把它一并吞掉。
+     */
+    {
+        OATPP_COMPONENT(std::shared_ptr<srv::auth::AuthService>, authService);
+        if (authService) {
+            auto ac = std::make_shared<AuthController>();
+            router->addController(ac);
+        }
+    }
+
+    // 设备列表接口：同样必须排在 RoomsController 之前（见上面的注释）。
+    {
+        OATPP_COMPONENT(std::shared_ptr<srv::auth::DeviceRegistry>, deviceRegistry);
+        if (deviceRegistry) {
+            auto dc = std::make_shared<DeviceController>();
+            router->addController(dc);
+        }
+    }
 
     auto sc = std::make_shared<StatisticsController>();
     router->addController(sc);
+
+    // 后台管理 API 与静态页面（/api/admin/*、/admin/*）
+    {
+        OATPP_COMPONENT(std::shared_ptr<srv::auth::AdminConfig>, adminConfig);
+        if (adminConfig && adminConfig->enabled) {
+            auto ac = std::make_shared<AdminController>();
+            router->addController(ac);
+
+            auto fc = std::make_shared<StaticFilesController>();
+            router->addController(fc);
+        } else {
+            SRV_LOGI("[Admin] disabled (admin.enabled=false) — /admin and /api/admin/* not served");
+        }
+    }
+
+    /* Create RoomsController and add all of its endpoints to router */
+    auto rc = std::make_shared<RoomsController>();
+    router->addController(rc);
 
     /* Get connection handler component */
     OATPP_COMPONENT(std::shared_ptr<oatpp::network::ConnectionHandler>, connectionHandler, "http");
@@ -127,6 +175,20 @@ void run(const oatpp::base::CommandLineArguments& cmdArgs)
         OATPP_COMPONENT(std::shared_ptr<Statistics>, statistics);
         statistics->runStatLoop();
     });
+
+    // Firebase 公钥（JWKS）周期刷新：登录验签全靠本地公钥，
+    // 这里按 auth.firebase.jwksRefreshSec 定期重拉，Google 轮换签名密钥后能自动跟上。
+    // 死循环线程，随进程退出即可，故 detach。
+    std::thread authTickThread([]{
+        OATPP_COMPONENT(std::shared_ptr<srv::auth::AuthService>, authService);
+        if (!authService || !authService->config().isFirebase())
+            return;
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            authService->tick();
+        }
+    });
+    authTickThread.detach();
 
     OATPP_COMPONENT(oatpp::Object<ConfigDto>, appConfig);
 

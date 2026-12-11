@@ -30,11 +30,25 @@ ENDIF ()
 
 include_directories(src)
 
+# SQLite amalgamation：单文件 C 源码，Windows / Linux 共用，不依赖系统库。
+set(SQLITE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../deps/sqlite3)
+
 set(sources
     src/app.cpp
     src/app_component.hpp
     src/controller/rooms_controller.hpp
     src/controller/statistics_controller.hpp
+    src/controller/auth_controller.hpp
+    src/controller/admin_controller.hpp
+    src/controller/static_files_controller.hpp
+    src/auth/auth_config.hpp
+    src/auth/session_token.hpp
+    src/auth/auth_provider.hpp
+    src/auth/mock_auth_provider.hpp
+    src/auth/firebase_auth_provider.hpp
+    src/auth/auth_service.hpp
+    src/auth/device_registry.hpp
+    src/auth/device_registry.cpp
     src/rooms/peer.cpp
     src/rooms/peer.hpp
     src/rooms/room.cpp
@@ -62,6 +76,14 @@ set(sources
 if (WIN32)
     list(APPEND sources ${CMAKE_CURRENT_SOURCE_DIR}/../deps/openssl/ms/applink.c)
 endif()
+
+# sqlite3.c 是第三方 C 源码，单独关掉一批警告，避免污染构建输出。
+set_source_files_properties(${SQLITE_DIR}/sqlite3.c PROPERTIES
+    COMPILE_OPTIONS "$<$<C_COMPILER_ID:MSVC>:/W0>"
+    COMPILE_OPTIONS "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>")
+
+# sqlite3.c 是 C 源码，和其他 C++ 源一起交给编译器按后缀处理。
+list(APPEND sources ${SQLITE_DIR}/sqlite3.c)
 
 add_executable(${PROJECT_NAME} ${sources} )
 
@@ -115,7 +137,17 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../deps/asio/include
   ${CMAKE_CURRENT_SOURCE_DIR}/../release/include/fbs
   ${CMAKE_CURRENT_SOURCE_DIR}/../deps/stl
+  ${CMAKE_CURRENT_SOURCE_DIR}/../deps/httplib
+  ${CMAKE_CURRENT_SOURCE_DIR}/../deps/sqlite3
 )
+
+# cpp-httplib：登录需要向 Google 拉取 JWKS 公钥（https，所以必须开 OpenSSL 支持）。
+#
+# 它是 header-only 单文件（deps/httplib/httplib.h），无预编译库，Linux/macOS 同样适用。
+# 宏只加在包含它的编译单元上（app.cpp），避免把 openssl 的完整头文件
+# 灌进其余所有源文件 —— 那些文件已经在用另一套 OpenSSL，混用容易出问题。
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/app.cpp
+    PROPERTIES COMPILE_DEFINITIONS "CPPHTTPLIB_OPENSSL_SUPPORT")
 
 if (WIN32)
 target_link_libraries(${PROJECT_NAME}
