@@ -131,5 +131,39 @@
 			},
 			"maxSctpMessageSize": 262144
 		}
+	},
+	"auth": {
+		"enabled": true,
+		"provider": "mock",
+		"enforceOnJoin": true,
+		"appId": "koom",
+		"anonymousPeerIdPrefixes": [
+			"ctrl_",
+			"host_"
+		],
+		"devicesDbFile": "./devices.db",
+		"sessionSecret": "",
+		"sessionSecretFile": "./auth_session_secret",
+		"sessionTtlSec": 86400,
+		"mock": {
+			"codeTtlSec": 300,
+			"codeLength": 6,
+			"resendIntervalSec": 60,
+			"maxAttempts": 5,
+			"returnCodeInResponse": false,
+			"fixedCode": ""
+		},
+		"firebase": {
+			"projectId": "",
+			"apiKey": "",
+			"jwksUrl": "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com",
+			"jwksCacheFile": "./firebase_jwks.json",
+			"jwksRefreshSec": 21600,
+			"httpProxy": "",
+			"httpProxyRequired": false,
+			"allowUnverifiedPhone": false,
+			"verifyTls": true,
+			"clockSkewSec": 60
+		}
 	}
 }
