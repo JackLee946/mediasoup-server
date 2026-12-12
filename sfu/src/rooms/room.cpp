@@ -120,10 +120,38 @@ void Room::destroy()
 void Room::createPeer(const std::shared_ptr<oatpp::websocket::AsyncWebSocket>& socket, const std::string& roomId, const std::string& peerId)
 {
     SRV_LOGD("createPeer()");
-    
+
+    // 同一个 peerId 重连：踢掉旧的，换新的。
+    //
+    // 原来这里是直接 return —— 新 socket 既不收到任何消息也没被关掉，
+    // 变成一个僵尸连接；而旧 peer 的 Producer 还留在房间里。
+    // 后果在远控里非常致命：
+    //   1. 主控端重连后，SFU 仍认为它在旧连接里，新连接的 consumer
+    //      全部建立失败，主控端画面卡死（或收到指向自己旧 Producer 的
+    //      consumer，看到的是已被 mute 的空流）；
+    //   2. 被控端的屏幕 Producer 会重复堆积，每次重连多一份。
+    // 这里改成显式关闭旧 peer 再建新的，语义是"后到的连接接管身份"。
     if (_peerMap.contains(peerId)) {
-        SRV_LOGE("there is already a Peer with same peerId [peerId:'%s']", peerId.c_str());
-        return;
+        SRV_LOGW("Peer with same peerId reconnecting, closing the old one [peerId:'%s']",
+                 peerId.c_str());
+        // 顺序很关键：先 close，让它走完整的清理流程（关 transport、关
+        // producer/consumer、并把条目从 _peerMap 摘掉），再兜底 erase。
+        // 反过来先 erase 的话，onPeerClose 里的 contains 检查会失败，
+        // transport 就永远不会被关闭，mediasoup worker 侧泄漏。
+        std::shared_ptr<Peer> stale;
+        auto snapshot = _peerMap.value();
+        auto it = snapshot.find(peerId);
+        if (it != snapshot.end()) {
+            stale = it->second;
+        }
+        if (stale) {
+            stale->close();   // 同步触发 onPeerClose -> erase
+        }
+        // close() 是幂等的；如果因为某种原因没清掉（例如已经 _closed），
+        // 这里再兜一次底，保证后面 emplace 能成功。
+        if (_peerMap.contains(peerId)) {
+            _peerMap.erase(peerId);
+        }
     }
 
     auto peer = std::make_shared<Peer>(socket, roomId, peerId);
@@ -185,6 +213,34 @@ void Room::pingAllPeers()
 bool Room::isEmpty()
 {
     return _peerMap.size() == 0;
+}
+
+size_t Room::peerCount()
+{
+    return _peerMap.size();
+}
+
+std::vector<std::shared_ptr<Peer>> Room::getPeers()
+{
+    std::vector<std::shared_ptr<Peer>> peers;
+    // 在 for_each 内部只做收集，不调用 _peerMap 的其它方法（shared_timed_mutex 不可重入）
+    _peerMap.for_each([&peers](const auto& kv) {
+        if (kv.second) peers.push_back(kv.second);
+    });
+    return peers;
+}
+
+bool Room::screenSharing()
+{
+    if (!_videoSharingController) return false;
+    return _videoSharingController->attached() && !_videoSharingController->closed();
+}
+
+std::string Room::sharingPeerId()
+{
+    if (!screenSharing()) return {};
+    const auto& peer = _videoSharingController->peer();
+    return peer ? peer->id() : std::string();
 }
 
 void Room::close()
@@ -273,6 +329,16 @@ void Room::onPeerClose(const std::string& peerId)
             item.second->close();
         });
     }
+    // 注意：这里**不能**加 _peerMap.erase(peerId)。
+    //
+    // onPeerClose 会在 peer->close() 的同步回调链里被调用，而这条链路上
+    // 有 transportControllers.for_each(...) 在持 _peerMap 的读锁
+    // （threadsafe_unordered_map 用的是 shared_timed_mutex）。在回调里
+    // 再取写锁 erase 会自锁，实测直接 0xc0000005 崩掉整个 SFU。
+    //
+    // "peer 断开后条目残留在 _peerMap、同 peerId 再也进不来" 这个问题
+    // 改在 createPeer 里处理：重连时 close 旧 peer 并显式 erase，
+    // 那条路径不在任何 for_each 回调里。
 }
 
 void Room::handleAudioLevelObserver()
